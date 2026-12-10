@@ -2,9 +2,9 @@
 
 A fault-tolerant, linearizable distributed key-value store built from scratch in Go.
 A cluster of nodes reaches consensus using the [Raft](https://raft.github.io/raft.pdf)
-algorithm. Any node accepts client requests; they are forwarded to the current leader,
-replicated to a majority, and then acknowledged — with automatic failover if the leader
-crashes.
+algorithm. Clients may contact any node; a non-leader answers "not leader" and the smart
+client retries the next node until it reaches the leader, which replicates the request to a
+majority before acknowledging it — with automatic failover if the leader crashes.
 
 This is architecturally identical to [etcd](https://github.com/etcd-io/etcd), the
 backing store for Kubernetes.
@@ -18,7 +18,8 @@ backing store for Kubernetes.
 | Leader election | Randomised election timeouts (150–300 ms); ~200 ms typical failover |
 | Log replication | AppendEntries with fast log conflict resolution (Raft §5.3) |
 | Log compaction | Snapshot + InstallSnapshot; bounded storage under sustained writes |
-| Exactly-once semantics | Client-ID + request-ID deduplication in the KV state machine |
+| Exactly-once semantics | Random client ID + per-client sequence-number deduplication in the KV state machine |
+| CheckQuorum | A leader that cannot reach a majority steps down instead of stalling clients |
 | Linearizability | Verified with the [Porcupine](https://github.com/anishathalye/porcupine) checker |
 | Durable persistence | Atomic-write file persister; in-memory persister for tests |
 | gRPC transport | Connection pool with per-RPC timeouts; all peer RPCs are non-blocking |
@@ -193,6 +194,10 @@ On Linux/macOS `go test ./tests/ -v -timeout 120s` works directly.
 | `TestLinearizabilityUnderFaults` | Same but with a mid-flight leader crash |
 | `TestSnapshotBasic` | Reads correct after log is compacted |
 | `TestSnapshotNewWritesAfterCompaction` | Overwrites and new writes correct post-snapshot |
+| `TestRegressionSeparateClients` | A new client per operation (like the CLI): every write applies |
+| `TestRegressionSnapshotBoundsState` | Compaction actually keeps Raft state below the threshold |
+| `TestRegressionSingleNode` | A 1-node cluster elects itself and commits |
+| `TestRegressionInstallSnapshot` | A restarted, far-behind follower is caught up via InstallSnapshot |
 
 ### Benchmarks
 
@@ -269,6 +274,16 @@ committed by the new leader piggybacks the commit of any previous-term entries.
 **Why 150 ms RPC timeout?**
 Election timeout is 150–300 ms. An RPC to a dead peer must fail fast enough that the
 leader can still send successful heartbeats within the timeout window.
+
+**Why CheckQuorum?**
+Without it, a leader cut off from the majority keeps believing it is leader forever, and
+clients that reach it wait for their full timeout. The leader now steps down if it has not
+heard from a majority within one maximum election timeout (300 ms).
+
+**Windows / OneDrive note:**
+Sync clients and antivirus scanners briefly lock freshly written files, which makes the
+atomic rename fail with "Access is denied". The file persister retries the rename for up
+to ~1.3 s and treats a persistent failure as fatal (Raft must never lose persisted state).
 
 **Deadlock hazard (fixed):**
 `InstallSnapshot` releases `rf.mu` *before* sending on `applyCh`. If it held the lock,

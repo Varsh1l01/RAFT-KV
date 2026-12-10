@@ -8,6 +8,9 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
+// maxMessageSize matches raft.MaxRPCMessageSize.
+const maxMessageSize = 512 << 20
+
 // Pool manages gRPC connections to Raft peers.
 type Pool struct {
 	mu    sync.Mutex
@@ -24,7 +27,11 @@ func (p *Pool) Dial(addr string) (raftpb.RaftServiceClient, error) {
 	if conn, ok := p.conns[addr]; ok {
 		return raftpb.NewRaftServiceClient(conn), nil
 	}
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(addr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		// Snapshots travel in a single InstallSnapshot message.
+		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(maxMessageSize),
+			grpc.MaxCallRecvMsgSize(maxMessageSize)))
 	if err != nil {
 		return nil, err
 	}

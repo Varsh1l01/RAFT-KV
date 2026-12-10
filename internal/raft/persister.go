@@ -1,8 +1,11 @@
 package raft
 
 import (
+	"log"
 	"os"
+	"path/filepath"
 	"sync"
+	"time"
 )
 
 // Persister provides durable storage for Raft state and snapshots.
@@ -57,20 +60,26 @@ func clone(b []byte) []byte {
 	return c
 }
 
-// FilePersister writes state atomically to disk.
+// FilePersister writes state atomically and durably to disk.
 type FilePersister struct {
-	mu   sync.Mutex
-	path string
+	mu        sync.Mutex
+	path      string
+	stateSize int // size of the last saved Raft state, so RaftStateSize needs no disk read
 }
 
 func NewFilePersister(path string) *FilePersister {
-	return &FilePersister{path: path}
+	fp := &FilePersister{path: path}
+	if info, err := os.Stat(path + ".raft"); err == nil {
+		fp.stateSize = int(info.Size())
+	}
+	return fp
 }
 
 func (fp *FilePersister) SaveRaftState(state []byte) {
 	fp.mu.Lock()
 	defer fp.mu.Unlock()
-	writeAtomic(fp.path+".raft", state)
+	mustWriteAtomic(fp.path+".raft", state)
+	fp.stateSize = len(state)
 }
 
 func (fp *FilePersister) ReadRaftState() []byte {
@@ -81,14 +90,20 @@ func (fp *FilePersister) ReadRaftState() []byte {
 }
 
 func (fp *FilePersister) RaftStateSize() int {
-	return len(fp.ReadRaftState())
+	fp.mu.Lock()
+	defer fp.mu.Unlock()
+	return fp.stateSize
 }
 
+// SaveStateAndSnapshot writes the snapshot first, then the Raft state. If we
+// crash in between, the old Raft state still describes a log that covers the
+// new snapshot, so restart is safe either way.
 func (fp *FilePersister) SaveStateAndSnapshot(state, snapshot []byte) {
 	fp.mu.Lock()
 	defer fp.mu.Unlock()
-	writeAtomic(fp.path+".raft", state)
-	writeAtomic(fp.path+".snap", snapshot)
+	mustWriteAtomic(fp.path+".snap", snapshot)
+	mustWriteAtomic(fp.path+".raft", state)
+	fp.stateSize = len(state)
 }
 
 func (fp *FilePersister) ReadSnapshot() []byte {
@@ -98,13 +113,58 @@ func (fp *FilePersister) ReadSnapshot() []byte {
 	return data
 }
 
-// writeAtomic writes to a .tmp file then renames over the target (atomic on POSIX; near-atomic on Windows).
-func writeAtomic(path string, data []byte) {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
-		return
+// mustWriteAtomic durably replaces path with data. Raft's safety depends on
+// persisted state, so a failed write is fatal rather than silently ignored.
+func mustWriteAtomic(path string, data []byte) {
+	if err := writeAtomic(path, data); err != nil {
+		log.Fatalf("persister: write %s: %v", path, err)
 	}
-	os.Rename(tmp, path)
+}
+
+// writeAtomic writes to a .tmp file, fsyncs it, then renames it over the target
+// (atomic on POSIX; near-atomic on Windows).
+func writeAtomic(path string, data []byte) error {
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := renameWithRetry(tmp, path); err != nil {
+		return err
+	}
+	// Persist the rename itself (directory entry). Not supported on Windows.
+	if dir, err := os.Open(filepath.Dir(path)); err == nil {
+		dir.Sync()
+		dir.Close()
+	}
+	return nil
+}
+
+// renameWithRetry retries os.Rename for a short while. On Windows, antivirus
+// scanners, search indexers and sync clients (e.g. OneDrive) briefly open
+// freshly written files, which makes replacing them fail with "Access is
+// denied" / sharing violations. These clear within milliseconds.
+func renameWithRetry(from, to string) error {
+	const attempts = 50
+	var err error
+	for i := 0; i < attempts; i++ {
+		if err = os.Rename(from, to); err == nil {
+			return nil
+		}
+		time.Sleep(time.Duration(i+1) * time.Millisecond) // ~1.3 s total
+	}
+	return err
 }
 
 // IPersister is the interface both Persister and FilePersister satisfy.

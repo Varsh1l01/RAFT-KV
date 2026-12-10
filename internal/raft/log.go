@@ -35,11 +35,14 @@ func (rf *Raft) logSlice(from, to int64) []LogEntry {
 	return result
 }
 
-// trimLogBefore discards entries up to and including absoluteIndex.
+// trimLogBefore discards entries up to and including absoluteIndex. The entry at
+// absoluteIndex becomes the new sentinel (carrying its own index and term).
+// Must be called while rf.lastSnapshotIndex still holds the OLD snapshot index,
+// i.e. before the caller updates the snapshot fields.
 func (rf *Raft) trimLogBefore(absoluteIndex int64) {
 	offset := absoluteIndex - rf.lastSnapshotIndex
-	newLog := make([]LogEntry, 1, int64(len(rf.log))-offset+1)
-	newLog[0] = LogEntry{Term: rf.lastSnapshotTerm, Index: rf.lastSnapshotIndex}
+	newLog := make([]LogEntry, 1, int64(len(rf.log))-offset)
+	newLog[0] = LogEntry{Term: rf.log[offset].Term, Index: absoluteIndex}
 	newLog = append(newLog, rf.log[offset+1:]...)
 	rf.log = newLog
 }

@@ -13,12 +13,13 @@ const snapshotRPCTimeout = 500 * time.Millisecond
 func (rf *Raft) Snapshot(index int64, snapshot []byte) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
-	if index <= rf.lastSnapshotIndex {
+	if index <= rf.lastSnapshotIndex || index > rf.lastLogIndex() {
 		return
 	}
-	rf.lastSnapshotTerm = rf.logAt(index).Term
+	term := rf.logAt(index).Term
+	rf.trimLogBefore(index) // must run while lastSnapshotIndex is still the old value
+	rf.lastSnapshotTerm = term
 	rf.lastSnapshotIndex = index
-	rf.trimLogBefore(index)
 	rf.persister.SaveStateAndSnapshot(rf.encodeState(), snapshot)
 }
 
@@ -54,6 +55,7 @@ func (rf *Raft) sendInstallSnapshot(peer int) {
 	if rf.state != Leader || rf.currentTerm != term {
 		return
 	}
+	rf.recordAck(peer)
 	if args.LastIncludedIndex > rf.matchIndex[peer] {
 		rf.matchIndex[peer] = args.LastIncludedIndex
 		rf.nextIndex[peer] = args.LastIncludedIndex + 1

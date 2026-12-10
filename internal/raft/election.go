@@ -15,6 +15,10 @@ func (rf *Raft) ticker() {
 	for !rf.killed() {
 		<-rf.electionTimer.C
 		rf.mu.Lock()
+		if rf.killed() {
+			rf.mu.Unlock()
+			return
+		}
 		if rf.state != Leader {
 			rf.startElection()
 		}
@@ -53,6 +57,10 @@ func (rf *Raft) startElection() {
 	}
 
 	votes := int32(1)
+	if len(rf.peers) == 1 { // single-node cluster: our own vote is a majority
+		rf.becomeLeader()
+		return
+	}
 	for i := range rf.peers {
 		if i == rf.me {
 			continue
@@ -126,6 +134,10 @@ func (rf *Raft) becomeLeader() {
 	for i := range rf.peers {
 		rf.nextIndex[i] = rf.lastLogIndex() + 1
 		rf.matchIndex[i] = 0
+		rf.lastAck[i] = time.Now() // grace period before the first quorum check
 	}
+	rf.matchIndex[rf.me] = rf.lastLogIndex()
+	// Assert leadership immediately instead of waiting for the first tick.
+	rf.sendAppendEntriesToAll()
 	go rf.sendHeartbeats()
 }

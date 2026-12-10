@@ -13,7 +13,7 @@ import (
 type RaftState int32
 
 const (
-	Follower  RaftState = iota
+	Follower RaftState = iota
 	Candidate
 	Leader
 )
@@ -75,8 +75,10 @@ type Raft struct {
 	applyCh   chan ApplyMsg
 	applyCond *sync.Cond
 
-	electionTimer   *time.Timer
-	heartbeatTicker *time.Ticker
+	electionTimer *time.Timer
+
+	// Leader only: when each peer last answered an RPC (CheckQuorum).
+	lastAck []time.Time
 }
 
 func NewRaft(peers []pb.RaftServiceClient, me int, persister IPersister, applyCh chan ApplyMsg) *Raft {
@@ -89,6 +91,7 @@ func NewRaft(peers []pb.RaftServiceClient, me int, persister IPersister, applyCh
 		log:        []LogEntry{{Term: 0, Index: 0}}, // sentinel
 		nextIndex:  make([]int64, len(peers)),
 		matchIndex: make([]int64, len(peers)),
+		lastAck:    make([]time.Time, len(peers)),
 	}
 	rf.applyCond = sync.NewCond(&rf.mu)
 	rf.readPersist(persister.ReadRaftState())
@@ -116,7 +119,11 @@ func (rf *Raft) Start(command []byte) (int64, int64, bool) {
 	entry := LogEntry{Term: rf.currentTerm, Index: index, Command: command}
 	rf.log = append(rf.log, entry)
 	rf.persist()
+	rf.matchIndex[rf.me] = index
 	rf.sendAppendEntriesToAll()
+	// A single-node cluster receives no replies, so commit here as well;
+	// for larger clusters this is a no-op until followers acknowledge.
+	rf.advanceCommitIndex()
 	return index, rf.currentTerm, true
 }
 
@@ -130,6 +137,9 @@ func (rf *Raft) GetState() (int64, bool) {
 // Kill marks the node as dead.
 func (rf *Raft) Kill() {
 	atomic.StoreInt32(&rf.dead, 1)
+	rf.mu.Lock()
+	rf.applyCond.Broadcast() // wake the applier so it can exit
+	rf.mu.Unlock()
 }
 
 func (rf *Raft) killed() bool {

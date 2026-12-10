@@ -8,6 +8,10 @@ import (
 	"google.golang.org/grpc"
 )
 
+// MaxRPCMessageSize bounds a single Raft RPC (an InstallSnapshot holds the
+// entire snapshot).
+const MaxRPCMessageSize = 512 << 20 // 512 MiB
+
 // Server wraps a Raft node and exposes it as a gRPC service.
 type Server struct {
 	pb.UnimplementedRaftServiceServer
@@ -36,7 +40,9 @@ func (s *Server) ListenAndServe(addr string) error {
 	if err != nil {
 		return err
 	}
-	grpcServer := grpc.NewServer()
+	// InstallSnapshot carries the whole snapshot in one message, so lift gRPC's
+	// 4 MB default receive limit.
+	grpcServer := grpc.NewServer(grpc.MaxRecvMsgSize(MaxRPCMessageSize))
 	pb.RegisterRaftServiceServer(grpcServer, s)
 	return grpcServer.Serve(lis)
 }

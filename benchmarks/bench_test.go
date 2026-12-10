@@ -112,9 +112,9 @@ func (bc *benchCluster) shutdown() {
 func BenchmarkPut1Node(b *testing.B) {
 	bc := newBenchCluster(b, 1)
 	defer bc.shutdown()
-	cl := bc.client()
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
+		cl := bc.client() // one client per goroutine: a Client serializes its requests
 		i := 0
 		for pb.Next() {
 			cl.Put(fmt.Sprintf("k%d", i), "v")
@@ -128,9 +128,9 @@ func BenchmarkPut1Node(b *testing.B) {
 func BenchmarkPut3Node(b *testing.B) {
 	bc := newBenchCluster(b, 3)
 	defer bc.shutdown()
-	cl := bc.client()
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
+		cl := bc.client() // one client per goroutine: a Client serializes its requests
 		i := 0
 		for pb.Next() {
 			cl.Put(fmt.Sprintf("k%d", i), "v")

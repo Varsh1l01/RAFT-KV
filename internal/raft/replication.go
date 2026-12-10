@@ -18,9 +18,39 @@ func (rf *Raft) sendHeartbeats() {
 			rf.mu.Unlock()
 			return
 		}
+		if !rf.hasQuorum() {
+			// CheckQuorum: we can no longer reach a majority, so we cannot
+			// commit anything. Step down instead of holding clients hostage;
+			// an election will run once a majority is reachable again.
+			rf.state = Follower
+			rf.resetElectionTimer()
+			rf.mu.Unlock()
+			return
+		}
 		rf.sendAppendEntriesToAll()
 		rf.mu.Unlock()
 	}
+}
+
+// quorumWindow is how long a leader may go without hearing from a majority.
+const quorumWindow = ElectionTimeoutMin + ElectionTimeoutRange
+
+// hasQuorum reports whether a majority (counting ourselves) has answered an
+// RPC within quorumWindow. Caller holds rf.mu.
+func (rf *Raft) hasQuorum() bool {
+	now := time.Now()
+	count := 1
+	for i, t := range rf.lastAck {
+		if i != rf.me && now.Sub(t) <= quorumWindow {
+			count++
+		}
+	}
+	return count > len(rf.peers)/2
+}
+
+// recordAck notes that peer answered us. Caller holds rf.mu.
+func (rf *Raft) recordAck(peer int) {
+	rf.lastAck[peer] = time.Now()
 }
 
 func (rf *Raft) sendAppendEntriesToAll() {
@@ -88,6 +118,7 @@ func (rf *Raft) sendAppendEntries(peer int) {
 	if rf.state != Leader || rf.currentTerm != term {
 		return
 	}
+	rf.recordAck(peer)
 
 	if reply.Success {
 		newMatch := args.PrevLogIndex + int64(len(args.Entries))
@@ -155,6 +186,14 @@ func (rf *Raft) AppendEntries(ctx context.Context, args *pb.AppendEntriesArgs) (
 	}
 	rf.state = Follower
 	rf.resetElectionTimer()
+
+	// A delayed/duplicated RPC can reference entries we have already compacted
+	// into a snapshot. Those are committed, so ask the leader to resume right
+	// after our snapshot instead of indexing into the log with a negative offset.
+	if args.PrevLogIndex < rf.lastSnapshotIndex {
+		reply.ConflictIndex = rf.lastSnapshotIndex + 1
+		return reply, nil
+	}
 
 	// Log consistency check.
 	if args.PrevLogIndex > rf.lastLogIndex() {

@@ -78,7 +78,7 @@ func startCluster(t *testing.T, n int) *Cluster {
 
 	// Start each node.
 	for i := 0; i < n; i++ {
-		c.nodes[i] = c.startNode(i, raftAddrs[i], kvAddrs[i])
+		c.nodes[i] = c.startNode(i, raftAddrs[i], kvAddrs[i], raft.NewPersister())
 	}
 
 	// Wait for a leader to be elected.
@@ -86,8 +86,7 @@ func startCluster(t *testing.T, n int) *Cluster {
 	return c
 }
 
-func (c *Cluster) startNode(id int, raftAddr, kvAddr string) *node {
-	persister := raft.NewPersister()
+func (c *Cluster) startNode(id int, raftAddr, kvAddr string, persister *raft.Persister) *node {
 	applyCh := make(chan raft.ApplyMsg, 256)
 
 	rf := raft.NewRaft(c.peerClients[id], id, persister, applyCh)
@@ -162,6 +161,22 @@ func (c *Cluster) waitForLeader(timeout time.Duration) int {
 	}
 	c.t.Fatal("no leader elected within timeout")
 	return -1
+}
+
+// restart brings node i back after kill, on the same addresses and with the
+// state it had persisted (like a process restarting on the same machine).
+func (c *Cluster) restart(i int, nd *node) *node {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.nodes[i] != nil {
+		c.t.Fatalf("restart: node %d is still running", i)
+	}
+	// Copy the persisted state so stray goroutines of the killed instance can't
+	// write into the restarted node's storage.
+	p := raft.NewPersister()
+	p.SaveStateAndSnapshot(nd.persister.ReadRaftState(), nd.persister.ReadSnapshot())
+	c.nodes[i] = c.startNode(i, nd.raftAddr, nd.kvAddr, p)
+	return c.nodes[i]
 }
 
 // kill stops node i.
